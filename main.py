@@ -72,10 +72,6 @@ import math
 
 ZONA_HORARIA = "America/Bogota"
 ESTADOS_ELIMINADA = ["eliminada", "eliminada_conductor"]
-MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio",
-         "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
-
-
 class ResenaIn(BaseModel):
     id_viaje: int
     id_pasajero: int
@@ -507,58 +503,38 @@ def rfc1_top_conductores(fecha_inicio: str, fecha_fin: str, zona: Optional[str] 
     return resultado
 
 
+def inicio_bogota(fecha: str):
+    try:
+        f = datetime.strptime(fecha[:10], "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Las fechas deben tener formato AAAA-MM-DD")
+    return f + timedelta(hours=5)
+
+
 @app.get("/consultas/rfc2")
 def rfc2_evolucion_conductor(id_conductor: int, anio: int = Query(..., ge=2000, le=2100)):
-    inicio = datetime(anio, 1, 1, 5)
-    fin = datetime(anio + 1, 1, 1, 5)
     pipeline = [
-        {"$match": {
-            "conductor.id_conductor": id_conductor,
-            "estado": "publicada",
-            "fecha_creacion": {"$gte": inicio, "$lt": fin},
-        }},
-        {"$group": {
-            "_id": {"$month": {"date": "$fecha_creacion", "timezone": ZONA_HORARIA}},
-            "nombre": {"$first": "$conductor.nombre"},
-            "promedio": {"$avg": "$calificacion"},
-            "total_resenas": {"$sum": 1},
-        }},
+        {
+            "$match": {
+                "conductor.id_conductor": id_conductor,
+                "estado": "publicada",
+                "fecha_creacion": {
+                    "$gte": datetime(anio, 1, 1, 5),
+                    "$lt": datetime(anio + 1, 1, 1, 5)
+                }
+            }
+        },
+        {
+            "$group": {
+                "_id": {"$month": {"date": "$fecha_creacion", "timezone": "America/Bogota"}},
+                "promedio": {"$avg": "$calificacion"},
+                "total_resenas": {"$sum": 1}
+            }
+        },
         {"$sort": {"_id": 1}},
+        {"$project": {"_id": 0, "mes": "$_id", "promedio": 1, "total_resenas": 1}}
     ]
-    por_mes = {f["_id"]: f for f in db["resenas"].aggregate(pipeline)}
-    nombre = next((f["nombre"] for f in por_mes.values()), None)
-    meses = []
-    anterior = None
-    for numero in range(1, 13):
-        fila = por_mes.get(numero)
-        promedio = redondear(fila["promedio"]) if fila else None
-        if promedio is None or anterior is None:
-            tendencia = None
-        elif promedio > anterior:
-            tendencia = "sube"
-        elif promedio < anterior:
-            tendencia = "baja"
-        else:
-            tendencia = "igual"
-        meses.append({
-            "mes": numero,
-            "nombre_mes": MESES[numero - 1],
-            "promedio": promedio,
-            "total_resenas": fila["total_resenas"] if fila else 0,
-            "tendencia": tendencia,
-        })
-        if promedio is not None:
-            anterior = promedio
-    total = sum(m["total_resenas"] for m in meses)
-    suma = sum(por_mes[m]["promedio"] * por_mes[m]["total_resenas"] for m in por_mes)
-    return {
-        "id_conductor": id_conductor,
-        "nombre": nombre,
-        "anio": anio,
-        "promedio_anual": redondear(suma / total) if total else None,
-        "total_resenas": total,
-        "meses": meses,
-    }
+    return list(db["resenas"].aggregate(pipeline))
 
 
 @app.get("/consultas/rfc3")
@@ -698,68 +674,43 @@ def rfa1_tablero_conductor(id_conductor: int, fecha_inicio: Optional[str] = None
 
 @app.get("/consultas/rfa2")
 def rfa2_tablero_pasajero(id_pasajero: int, fecha_inicio: Optional[str] = None, fecha_fin: Optional[str] = None):
-    periodo = rango_fechas(fecha_inicio, fecha_fin)
-    filtro_resenas = {"pasajero.id_pasajero": id_pasajero}
-    filtro_calificaciones = {"pasajero.id_pasajero": id_pasajero}
+    pasajero = id_pasajero
+    periodo = {}
+    if fecha_inicio:
+        periodo["$gte"] = inicio_bogota(fecha_inicio)
+    if fecha_fin:
+        periodo["$lt"] = inicio_bogota(fecha_fin)
+
+    filtro_resenas = {"pasajero.id_pasajero": pasajero}
+    filtro_calificaciones = {"pasajero.id_pasajero": pasajero}
     if periodo:
         filtro_resenas["fecha_creacion"] = periodo
         filtro_calificaciones["fecha_creacion"] = periodo
-    pipeline = [
+
+    escritas = list(db["resenas"].aggregate([
         {"$match": filtro_resenas},
-        {"$facet": {
-            "escritas": [
-                {"$group": {
-                    "_id": None,
-                    "nombre": {"$first": "$pasajero.nombre"},
-                    "total_escritas": {"$sum": 1},
-                    "publicadas": {"$sum": {"$cond": [{"$eq": ["$estado", "publicada"]}, 1, 0]}},
-                    "eliminadas": {"$sum": {"$cond": [{"$in": ["$estado", ESTADOS_ELIMINADA]}, 1, 0]}},
-                    "promedio_otorgado": {"$avg": "$calificacion"},
-                    "con_respuesta": {"$sum": {"$cond": [{"$ifNull": ["$respuesta.texto", False]}, 1, 0]}},
-                }},
-            ],
-            "por_conductor": [
-                {"$group": {
-                    "_id": "$conductor.id_conductor",
-                    "conductor": {"$first": "$conductor.nombre"},
-                    "resenas": {"$sum": 1},
-                    "promedio_otorgado": {"$avg": "$calificacion"},
-                }},
-                {"$sort": {"resenas": -1, "conductor": 1}},
-                {"$project": {"_id": 0, "id_conductor": "$_id", "conductor": 1, "resenas": 1,
-                              "promedio_otorgado": {"$round": ["$promedio_otorgado", 2]}}},
-            ],
-        }},
-        {"$lookup": {
-            "from": "calificaciones",
-            "pipeline": [
-                {"$match": filtro_calificaciones},
-                {"$group": {
-                    "_id": None,
-                    "nombre": {"$first": "$pasajero.nombre"},
-                    "promedio_recibido": {"$avg": "$puntuacion"},
-                    "calificaciones_recibidas": {"$sum": 1},
-                }},
-            ],
-            "as": "recibidas",
-        }},
-    ]
-    resultado = list(db["resenas"].aggregate(pipeline))[0]
-    escritas = resultado["escritas"][0] if resultado["escritas"] else {}
-    recibidas = resultado["recibidas"][0] if resultado["recibidas"] else {}
-    return {
-        "id_pasajero": id_pasajero,
-        "nombre": escritas.get("nombre") or recibidas.get("nombre"),
-        "fecha_inicio": fecha_inicio,
-        "fecha_fin": fecha_fin,
-        "indicadores": {
-            "total_resenas_escritas": escritas.get("total_escritas", 0),
-            "publicadas": escritas.get("publicadas", 0),
-            "eliminadas": escritas.get("eliminadas", 0),
-            "promedio_otorgado": redondear(escritas.get("promedio_otorgado")),
-            "resenas_con_respuesta": escritas.get("con_respuesta", 0),
-            "promedio_recibido": redondear(recibidas.get("promedio_recibido")),
-            "calificaciones_recibidas": recibidas.get("calificaciones_recibidas", 0),
+        {
+            "$group": {
+                "_id": None,
+                "resenas_escritas": {"$sum": 1},
+                "promedio_otorgado": {"$avg": "$calificacion"}
+            }
         },
-        "por_conductor": resultado["por_conductor"],
+        {"$project": {"_id": 0, "resenas_escritas": 1, "promedio_otorgado": 1}}
+    ]))
+
+    con_respuesta = db["resenas"].count_documents(dict(filtro_resenas, **{"respuesta.texto": {"$ne": None}}))
+
+    recibidas = list(db["calificaciones"].aggregate([
+        {"$match": filtro_calificaciones},
+        {"$group": {"_id": None, "promedio_recibido": {"$avg": "$puntuacion"}}},
+        {"$project": {"_id": 0, "promedio_recibido": 1}}
+    ]))
+
+    return {
+        "id_pasajero": pasajero,
+        "resenas_escritas": escritas[0]["resenas_escritas"] if escritas else 0,
+        "promedio_otorgado": escritas[0]["promedio_otorgado"] if escritas else "Sin calificaciones",
+        "resenas_con_respuesta": con_respuesta,
+        "promedio_recibido": recibidas[0]["promedio_recibido"] if recibidas else "Sin calificaciones",
     }
